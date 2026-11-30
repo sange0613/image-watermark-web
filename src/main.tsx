@@ -285,11 +285,8 @@ function App() {
 
   async function addFiles(fileList: FileList | File[]) {
     if (exportLock.current) return;
-    const files = Array.from(fileList).filter((file) => file.type.startsWith('image/'));
-    if (files.length === 0) {
-      setStatus('没有找到可读取的图片。');
-      return;
-    }
+    const files = Array.from(fileList);
+    if (!files.length) return;
 
     const loaded: PhotoItem[] = [];
     for (let index = 0; index < files.length; index += 1) {
@@ -298,7 +295,11 @@ function App() {
       const url = URL.createObjectURL(file);
       resources.current.add(url);
       let image: HTMLImageElement;
-      try { image = await loadImage(url); } catch { URL.revokeObjectURL(url); resources.current.delete(url); setStatus(`无法读取：${file.name}`); continue; }
+      try { image = await loadImage(url); } catch {
+        URL.revokeObjectURL(url);
+        resources.current.delete(url);
+        continue;
+      }
       const crop = cropMode === 'smart' ? createSmartCrop(image, aspectRatio) : createCenteredCrop(image.width, image.height, aspectRatio);
       loaded.push({
         id: `${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
@@ -315,12 +316,10 @@ function App() {
       });
     }
 
-    setPhotos((items) => {
-      const existing = new Set(items.map((item) => `${item.name}:${item.file.size}`));
-      return [...items, ...loaded.filter((item) => !existing.has(`${item.name}:${item.file.size}`))];
-    });
+    setPhotos((items) => [...items, ...loaded]);
     setSelectedId((current) => current ?? loaded[0]?.id ?? null);
-    setStatus(`已载入 ${photos.length + loaded.length} 张图片`);
+    const failed = files.length - loaded.length;
+    setStatus(`本次已载入 ${loaded.length} 张图片${failed ? `，${failed} 个文件无法读取` : ''}`);
   }
 
   function removeSelected() {
@@ -572,6 +571,8 @@ function App() {
     const errors: { id: string; name: string; reason: string }[] = [];
     let completed = 0;
     const usedNames = new Set<string>();
+    const zip = !window.desktop && !directoryHandle && queue.length > 1 ? new JSZip() : null;
+    const packedPhotos: PhotoItem[] = [];
     try {
     if (window.desktop && !desktopFolder) {
       const folder = await window.desktop.currentOutput();
@@ -608,22 +609,42 @@ function App() {
           const writable = await directoryHandle.getFileHandle(name, { create: true }).then((handle) => handle.createWritable());
           await writable.write(blob);
           await writable.close();
+        } else if (zip) {
+          zip.file(name, blob);
+          packedPhotos.push(photo);
         } else {
           downloadBlob(blob, name);
-          await new Promise(resolve => window.setTimeout(resolve, 250));
         }
         completed += 1;
-        updatePhoto(photo.id, (item) => ({ ...item, status: '已导出' }));
+        updatePhoto(photo.id, (item) => ({ ...item, status: zip ? '等待打包' : '已导出' }));
       } catch (error) {
         errors.push({ id: photo.id, name: photo.name, reason: error instanceof Error ? error.message : String(error) });
         setFailures([...errors]);
         updatePhoto(photo.id, (item) => ({ ...item, status: '失败' }));
       }
-      setExportProgress(((index + 1) / queue.length) * 100);
+      setExportProgress(((index + 1) / queue.length) * (zip ? 90 : 100));
       setStatus(`正在导出 ${index + 1} / ${queue.length} 张`);
       await new Promise((resolve) => window.setTimeout(resolve, 0));
     }
 
+    if (zip && packedPhotos.length) {
+      setStatus(`正在打包 ${packedPhotos.length} 张图片`);
+      try {
+        const blob = await zip.generateAsync({ type: 'blob' }, ({ percent }) => setExportProgress(90 + percent / 10));
+        downloadBlob(blob, `导出图片-${new Date().toISOString().slice(0, 10)}.zip`);
+        for (const photo of packedPhotos) updatePhoto(photo.id, (item) => ({ ...item, status: '已导出' }));
+      } catch (error) {
+        const reason = `ZIP 打包失败：${error instanceof Error ? error.message : String(error)}`;
+        for (const photo of packedPhotos) {
+          errors.push({ id: photo.id, name: photo.name, reason });
+          updatePhoto(photo.id, (item) => ({ ...item, status: '失败' }));
+        }
+        setFailures([...errors]);
+        setStatus(reason);
+        return;
+      }
+    }
+    if (!cancelled.current) setExportProgress(100);
     setStatus(
       cancelled.current ? '导出已停止' : errors.length ? '部分图片未导出，请查看失败项' : '导出完成',
     );
@@ -967,7 +988,7 @@ function App() {
             </select>
             <label>保存位置</label>
             <div className="path-row">
-              <input readOnly value={outputFolderName ?? '浏览器下载'} />
+              <input readOnly value={outputFolderName ?? (photos.length > 1 ? '浏览器下载 ZIP' : '浏览器下载')} />
               {canUseDirectoryPicker && <button title="选择保存文件夹" aria-label="选择保存文件夹" onClick={chooseOutputFolder}><FolderOpen size={16} /></button>}
               {desktopFolder && <button title="打开保存位置" aria-label="打开保存位置" onClick={() => window.desktop?.openOutput().catch(() => setStatus('无法打开保存位置'))}><FolderOpen size={16} /></button>}
               {outputFolderName && !window.desktop && <button title="改为浏览器下载" aria-label="改为浏览器下载" onClick={() => { setDirectoryHandle(null); setDesktopFolder(null); }}><X size={16} /></button>}
@@ -975,7 +996,7 @@ function App() {
           </ControlSection>
           </fieldset>
           <div className="export-actions">
-            <button className="export primary" disabled={!photos.length || exporting} onClick={() => exportAll()}><Download size={17} />{exporting ? '正在导出' : outputFolderName ? '保存到文件夹' : '导出图片'} {photos.length ? `${photos.length} 张` : ''}</button>
+            <button className="export primary" disabled={!photos.length || exporting} onClick={() => exportAll()}><Download size={17} />{exporting ? '正在导出' : outputFolderName ? '保存到文件夹' : photos.length > 1 ? '下载 ZIP' : '导出图片'} {photos.length ? `${photos.length} 张` : ''}</button>
             <button className="export live-export" disabled={!liveCount || exporting} onClick={() => exportLive()}><ScanLine size={17} />导出实况照片 {liveCount} 张</button>
             {exporting && <button className="cancel" onClick={() => { cancelled.current = true; setStatus('正在取消…'); }}><X size={16} />取消导出</button>}
             <progress aria-label="导出进度" value={exportProgress} max={100} />
@@ -1210,6 +1231,7 @@ async function renderExport(photo: PhotoItem, output: ExportSize, format: string
   const type = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg';
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, 0.92));
   if (!blob) throw new Error('导出失败');
+  if (blob.type !== type) throw new Error(`当前浏览器不支持导出 ${format.toUpperCase()}，请选择其他格式`);
   return blob;
 }
 
